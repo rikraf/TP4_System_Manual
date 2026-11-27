@@ -245,14 +245,19 @@ Several of these reset commands are unused. * indicates more details below.
 |0x15|0|NA|Pulse the RX_DP Reset
 |0x16|various|Command for ASIC|Write an ASIC register*|
 |0x17|various|Address to read|Read an ASIC register*|
+|0x18|1|Top/bottom select|Bulk pixel read*|
 |0x20|2|HK Interval, HK mode| Set Housekeeping report interval*|
 |0x24|0|NA|Read IIC MUX on VCU128 (unused)|
 |0x25|0|NA|Set IIC MUX  to '1' (unused)|
+|0x26|7|Trip points, config|Set TMP102 over-temperature trip points*|
+|0x27|0|NA|Read back TMP102 trip points*|
+|0x28|0|NA|Read the four TMP102 temperatures*|
 |0x30|0|NA|Open ASIC Shutter|
 |0x31|0|NA|Close Shutter|
 |0x32|1028|LUT Contents|Set the GAIN Lookup Table*|
 |0x33|1028|LUT Contents|Set the OFFSET Lookup Table*|
 |0x40|10|Centrioder parameters| Setup centroider*
+|0x41|1|DIGPIX bits|Turn DIGPIX outputs on or off*|
 
 ### ID 0x16: Write ASIC reg
 
@@ -335,6 +340,36 @@ the FPGA sends nothing to the host. It prints an error on the console and
 adds 1 to its read-error count. The host should use a receive timeout to
 detect a failed read.
 
+### ID 0x18: Bulk pixel read
+
+Reads out pixel data in bulk through the slow-control link, by reading the
+ASIC's column read-write register (CRW) over and over.
+
+| byte | contents |
+|---|---|
+| 0 | 0x18 |
+| 1 | Bit 0: 0 = bottom half (register 0x4203), 1 = top half (register 0xC203) |
+
+The FPGA sends 32 read requests to the selected register, collects the 32
+responses, and sends them to the host as one 1280-byte packet. It does this
+113 times, then sends a 4-byte end packet.
+
+Each 1280-byte data packet holds 32 ASIC responses of 40 bytes each. Each
+response is 10 32-bit words, exactly as they came from the ASIC: a sync word,
+a command/address word, then 8 data words (32 bytes). Each 32-bit word is
+sent LS byte first. Unlike command 0x17, the data is binary, not ASCII hex,
+and there is no marker byte.
+
+The end packet is the 32-bit word 0xFFFFFFFE, LS byte first (`FE FF FF FF`).
+
+If the 32 responses for a packet don't all arrive in time, the FPGA prints an
+error on the console and skips that packet. The host should count the data
+packets it receives before the end packet, and treat fewer than 113 as a
+failed read.
+
+The whole read takes roughly half a second, during which the FPGA handles no
+other commands.
+
 ### ID 0x20: Set HK Interval
 
 Sets how often the FPGA sends a housekeeping packet, and what goes in it.
@@ -356,10 +391,72 @@ packet). These are read over I2C and do not use the ASIC, so mode 0 is safe
 to use at any time.
 
 In mode 1, the FPGA also reads four analog values through the ASIC's internal
-ADC (20-byte packet). To do this it writes ASIC register 0xA01A and empties
-the slow-control response FIFO each time. Avoid mode 1 while the host is
-doing its own register reads or writes (commands 0x16 and 0x17), or the
-responses can get mixed up.
+ADC (20-byte packet). Be aware of two side effects:
+
+- To select each signal, the FPGA writes ASIC register 0xA01A (the analog
+  output mux) and then triggers the ADC. Any value the host has put in 0xA01A
+  is overwritten.
+- Each ADC conversion takes about 28 ms, so building a mode-1 packet holds up
+  the FPGA for more than 100 ms. Commands that arrive during that time are
+  handled only after the packet is sent.
+
+### ID 0x26: Set TMP102 trip points
+
+Sets the over-temperature trip points of all four TMP102 board temperature
+sensors. The sensors' ALERT outputs drive a hardware interlock.
+
+| byte | contents |
+|---|---|
+| 0 | 0x26 |
+| 1 | Reserved (send 0) |
+| 2–3 | T_HIGH, MS byte first |
+| 4–5 | T_LOW, MS byte first |
+| 6–7 | TMP102 configuration register, MS byte first |
+
+T_HIGH and T_LOW use the TMP102 temperature format: a 12-bit value in the top
+12 bits, 0.0625 °C per count. In other words, the 16-bit value is the
+temperature in °C × 256. For example, 50 °C is 0x3200.
+
+T_HIGH is the trip point. T_LOW is the point at which the alert clears again
+(hysteresis), not a low-temperature alarm.
+
+In the configuration register, keep TM = 0 (comparator mode) and POL = 0
+(ALERT active low). Otherwise the hardware interlock will not work.
+
+The same values are written to all four sensors. The FPGA sends no reply, but
+prints the values it wrote on the console. Use command 0x27 to check them.
+
+### ID 0x27: Read TMP102 trip points
+
+Reads back the T_HIGH and T_LOW trip points from all four TMP102 sensors. The
+command is a single byte, 0x27. The FPGA replies with an 18-byte packet:
+
+| byte | contents |
+|---|---|
+| 0 | 0xA5 |
+| 1 | 0x27 |
+| 2+4n – 3+4n | T_HIGH of sensor n (n = 0–3), MS byte first |
+| 4+4n – 5+4n | T_LOW of sensor n, MS byte first |
+
+Values are in the same format as for command 0x26. If an I2C error occurs, the
+reply is still sent, but the values from the failed sensor onwards are not
+valid.
+
+### ID 0x28: Read TMP102 temperatures
+
+Reads the current temperature from all four TMP102 sensors. The command is a
+single byte, 0x28. This uses only the I2C bus, not the ASIC, so it is safe to
+use at any time. The FPGA replies with a 10-byte packet:
+
+| byte | contents |
+|---|---|
+| 0 | 0xA5 |
+| 1 | 0x28 |
+| 2+2n – 3+2n | Temperature of sensor n (n = 0–3), MS byte first |
+
+Values are in the same format as for command 0x26 (°C × 256). If an I2C error
+occurs, the reply is still sent, but the values from the failed sensor onwards
+are not valid.
 
 ### ID 0x32: Set Gain LUT
 
@@ -428,6 +525,17 @@ The FPGA sends no reply.
 This command only works in the crunched-mode firmware build. In the RAW
 build it is ignored.
 
+### ID 0x41: Set DIGPIX outputs
+
+Turns the four DIGPIX outputs on or off.
+
+| byte | contents |
+|---|---|
+| 0 | 0x41 |
+| 1 | Bits 0–3: one bit per DIGPIX output, 1 = on. Bits 4–7 are ignored |
+
+The new setting replaces the previous one for all four outputs. The FPGA
+sends no reply.
 
 
 
