@@ -245,7 +245,7 @@ Several of these reset commands are unused. * indicates more details below.
 |0x15|0|NA|Pulse the RX_DP Reset
 |0x16|various|Command for ASIC|Write an ASIC register*|
 |0x17|various|Address to read|Read an ASIC register*|
-|0x20|1|HK Interval| Set Housekeeping report interval*|
+|0x20|2|HK Interval, HK mode| Set Housekeeping report interval*|
 |0x24|0|NA|Read IIC MUX on VCU128 (unused)|
 |0x25|0|NA|Set IIC MUX  to '1' (unused)|
 |0x30|0|NA|Open ASIC Shutter|
@@ -336,9 +336,99 @@ adds 1 to its read-error count. The host should use a receive timeout to
 detect a failed read.
 
 ### ID 0x20: Set HK Interval
+
+Sets how often the FPGA sends a housekeeping packet, and what goes in it.
+
+| byte | contents |
+|---|---|
+| 0 | 0x20 |
+| 1 | Interval, in timer ticks of about 1.25 s. 0 = stop sending housekeeping |
+| 2 | Mode: 0 = board temperatures only, 1 = temperatures plus ASIC ADC readings |
+
+Example: `20 04 00` sends a temperature-only housekeeping packet about every
+5 s. This is also the setting at power-up.
+
+The interval count restarts when this command is received, so the first
+packet after the command arrives one full interval later.
+
+In mode 0, each packet contains the four TMP102 board temperatures (12-byte
+packet). These are read over I2C and do not use the ASIC, so mode 0 is safe
+to use at any time.
+
+In mode 1, the FPGA also reads four analog values through the ASIC's internal
+ADC (20-byte packet). To do this it writes ASIC register 0xA01A and empties
+the slow-control response FIFO each time. Avoid mode 1 while the host is
+doing its own register reads or writes (commands 0x16 and 0x17), or the
+responses can get mixed up.
+
 ### ID 0x32: Set Gain LUT
+
+Loads one column of the per-pixel gain lookup table. The FPGA applies this
+gain to each pixel's ToT value when crunched mode is enabled (command 0x11).
+The table holds one 16-bit value per pixel, for 448 columns of 512 rows, so a
+full load takes 448 commands.
+
+| byte | contents |
+|---|---|
+| 0 | 0x32 |
+| 1 | Unused (send 0) |
+| 2 | Column number |
+| 3 | Unused (send 0) |
+| 4–1027 | 512 gain values, rows 0 to 511, 2 bytes each, LS byte first |
+
+Gain values are fixed-point with 8 fractional bits: 0x0100 = 1.0 and
+0x0080 = 0.5. At power-up every pixel's gain is set to 1.0.
+
+The FPGA sends no reply. A column number above 447 is ignored.
+
+This command only works in the crunched-mode firmware build. In the RAW
+build it is ignored.
+
 ### ID 0x33: Set Offset LUT
+
+Loads one column of the per-pixel offset lookup table. The packet layout is
+the same as for command 0x32, with 0x33 in byte 0 and 512 offset values in
+place of the gains.
+
+| byte | contents |
+|---|---|
+| 0 | 0x33 |
+| 1 | Unused (send 0) |
+| 2 | Column number |
+| 3 | Unused (send 0) |
+| 4–1027 | 512 offset values, rows 0 to 511, 2 bytes each, LS byte first |
+
+Offset values are signed 16-bit integers. At power-up every pixel's offset is
+set to 0.
+
+The FPGA sends no reply. A column number above 447 is ignored.
+
+This command only works in the crunched-mode firmware build. In the RAW
+build it is ignored.
+
 ### ID 0x40: Set Centroider parameters
+
+Sets the rules the centroider uses to group pixel hits into clusters. This
+command does not turn the centroider on: use byte 7 of command 0x11 for that.
+
+| byte | contents |
+|---|---|
+| 0 | 0x40 |
+| 1 | Unused (send 0) |
+| 2–3 | Time window: hits closer together in time than this can join the same cluster |
+| 4–5 | Distance (EPS): hits closer together than this, in pixels, can join the same cluster. 10 bits, 0–1023 |
+| 6–7 | Minimum number of pixels in a cluster |
+| 8–9 | Maximum number of pixels in a cluster |
+
+Each value is 16 bits, LS byte first.
+
+At power-up the settings are: time window 5000, distance 10, minimum 1 pixel,
+maximum 100 pixels.
+
+The FPGA sends no reply.
+
+This command only works in the crunched-mode firmware build. In the RAW
+build it is ignored.
 
 
 
