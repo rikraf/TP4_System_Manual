@@ -226,7 +226,7 @@ The 1GbE interface has a fixed IP address of 192.168.1.10 and expects the host t
 
 ## Command Data Format
 
-Commands are sent out in UDP packets of various lengths, to UDP port 5002.
+Commands are sent out in UDP packets of various lengths, to UDP port 5001.
 The first byte (byte 0) of the data payload is the command identifier, the following bytes constitute the command payload.
 Several of these reset commands are unused. * indicates more details below.
 
@@ -372,8 +372,7 @@ full load takes 448 commands.
 |---|---|
 | 0 | 0x32 |
 | 1 | Unused (send 0) |
-| 2 | Column number |
-| 3 | Unused (send 0) |
+| 2–3 | Column number, 0–447, LS byte first |
 | 4–1027 | 512 gain values, rows 0 to 511, 2 bytes each, LS byte first |
 
 Gain values are fixed-point with 8 fractional bits: 0x0100 = 1.0 and
@@ -394,8 +393,7 @@ place of the gains.
 |---|---|
 | 0 | 0x33 |
 | 1 | Unused (send 0) |
-| 2 | Column number |
-| 3 | Unused (send 0) |
+| 2–3 | Column number, 0–447, LS byte first |
 | 4–1027 | 512 offset values, rows 0 to 511, 2 bytes each, LS byte first |
 
 Offset values are signed 16-bit integers. At power-up every pixel's offset is
