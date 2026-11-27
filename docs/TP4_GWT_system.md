@@ -255,7 +255,86 @@ Several of these reset commands are unused. * indicates more details below.
 |0x40|10|Centrioder parameters| Setup centroider*
 
 ### ID 0x16: Write ASIC reg
+
+Writes data to one ASIC register over the slow-control link. The FPGA sends
+the command bytes on to the ASIC almost unchanged. The one exception is the
+two bytes that follow the 0xAA header: the host puts a packet serial number
+there, and the FPGA replaces it with 0x0000 (the ASIC's "write" code) before
+sending.
+
+| byte | contents |
+|---|---|
+| 0 | 0x16 |
+| 1 | 0xAA (ASIC command header) |
+| 2–3 | Packet serial number, LS byte first |
+| 4–5 | Register address, MS byte first |
+| 6… | Register data, MS byte first |
+
+The data after byte 4 is sent in 4-byte groups, so the payload length minus 1
+should be a multiple of 4. Pad the data if needed.
+
+Example: `16 AA 01 00 80 71 FF FF` writes 0xFFFF to register 0x8071, with
+serial number 1.
+
+After sending the command, the FPGA waits for the ASIC's write response. If
+the response comes back and names the same register address, the FPGA sends
+an acknowledge packet to the host:
+
+| byte | contents |
+|---|---|
+| 0 | 0x55 |
+| 1 | 0x00 |
+| 2–3 | Serial number of the acknowledged write, LS byte first |
+| 4–23 | Unused (ignore) |
+
+If no response arrives (timeout is about 0.5 ms, or about 60 ms for register
+0xA033), or the response is for the wrong register, the FPGA sends no
+acknowledge. It prints an error on the console and adds 1 to its write-error
+count. The host should treat a missing acknowledge as a failed write and send
+it again.
+
+The serial number should go up by one with each write. If a serial number is
+repeated or skipped, the FPGA prints a warning on the console, but it still
+carries out the write.
+
 ### ID 0x17: Read ASIC reg
+
+Reads one ASIC register and returns its contents to the host.
+
+| byte | contents |
+|---|---|
+| 0 | 0x17 |
+| 1 | N = size of the register, in 32-bit words |
+| 2 | 0xAA (ASIC command header) |
+| 3–4 | 0x00 0x01 (ASIC "read" code) |
+| 5–6 | Register address, MS byte first |
+| 7… | Padding, so the payload length minus 2 is a multiple of 4 |
+
+Example: `17 01 AA 00 01 80 71 00` reads register 0x8071, which is one word
+long.
+
+Before sending the read, the FPGA clears out anything left in the
+slow-control response FIFO. It then waits for the ASIC's reply. It checks
+that the reply is a read response and that it names the requested register,
+then sends the following packet to the host:
+
+| byte | contents |
+|---|---|
+| 0 | 0x88 (register readback marker) |
+| 1–8 | ASIC response sync word, as 8 ASCII hex characters |
+| 9–16 | ASIC response command/address word, as 8 ASCII hex characters |
+| 17… | N register data words, 8 ASCII hex characters each |
+| last | 0x00 (null terminator) |
+
+The packet is 8·(N+2)+2 bytes long. The register value is sent as text
+(for example `"0000FFFF"`), not as binary.
+
+Read commands have no serial number and no acknowledge. If the ASIC does not
+reply in time, or replies with the wrong register or with a write response,
+the FPGA sends nothing to the host. It prints an error on the console and
+adds 1 to its read-error count. The host should use a receive timeout to
+detect a failed read.
+
 ### ID 0x20: Set HK Interval
 ### ID 0x32: Set Gain LUT
 ### ID 0x33: Set Offset LUT
