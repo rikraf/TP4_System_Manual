@@ -16,6 +16,9 @@ There are four firmware designs:
 
 All systems use the 1GbE for control and housekeeping data.
 
+The Microblaze software for all versions is in a separate repo:
+https://github.com/rikraf/TP4_FPGA_software
+
 ## Contents
 
 - [Hardware](#hardware)
@@ -30,6 +33,7 @@ All systems use the 1GbE for control and housekeeping data.
   - [Command Data Format](#command-data-format)
   - [Science Data Format, 1GbE system](#science-data-format-1gbe-system)
   - [Science Data Format, 100GbE system](#science-data-format-100gbe-system)
+- [Making release files](#making-release-files)
 - [MicroBlaze Software](#microblaze-software)
 - [Setting up 100Gb NIC, etc.](#setting-up-100gb-nic-etc)
 - [The > 1.28 Gb/s problem](#the--128-gbs-problem)
@@ -252,6 +256,7 @@ Several of these reset commands are unused. * indicates more details below.
 |0x26|7|Trip points, config|Set TMP102 over-temperature trip points*|
 |0x27|0|NA|Read back TMP102 trip points*|
 |0x28|0|NA|Read the four TMP102 temperatures*|
+|0x29|0|NA|Read the build ID*|
 |0x30|0|NA|Open ASIC Shutter|
 |0x31|0|NA|Close Shutter|
 |0x32|1028|LUT Contents|Set the GAIN Lookup Table*|
@@ -458,6 +463,66 @@ Values are in the same format as for command 0x26 (°C × 256). If an I2C error
 occurs, the reply is still sent, but the values from the failed sensor onwards
 are not valid.
 
+### ID 0x29: Read build ID
+
+Returns the build identification block: what gateware and software are
+running, on which hardware, and when they were built. The command is a single
+byte, 0x29. It uses neither the ASIC nor the I2C bus, so it is safe to use at
+any time. The FPGA replies with a 66-byte packet:
+
+| byte | contents |
+|---|---|
+| 0 | 0xA5 |
+| 1 | 0x29 |
+| 2–65 | The 64-byte identification block, below |
+
+The block comes from a small ROM in the gateware (`id_rom_AXI`) that is filled
+in when the .bit and .mcs files are made (see
+[Making release files](#making-release-files)). The MicroBlaze reads it once
+at boot and also prints it on the UART. Multi-byte fields are big-endian.
+Offsets are from the start of the block, so add 2 for the offset in the reply.
+
+| offset | size | contents |
+|---|---|---|
+| 0x00 | 4 | Magic, ASCII `TP4I`. Anything else means the ROM was not programmed |
+| 0x04 | 1 | Layout version, 1 |
+| 0x05 | 1 | Hardware ID: 0 = Single ETU, 1 = TP4_COMPACT |
+| 0x06 | 1 | Hardware revision |
+| 0x07 | 1 | Flags: bit 0 = the gateware repo had uncommitted changes; bit 1 = the software repo had uncommitted changes |
+| 0x08 | 2 | Gateware compile number (the 12 in 12b) |
+| 0x0A | 1 | Software variant letter, ASCII (the b in 12b); 0 if none |
+| 0x0B | 1 | Reserved, 0 |
+| 0x0C | 4 | Build time, Unix seconds (UTC) |
+| 0x10 | 4 | Gateware git commit, the first 8 hex digits |
+| 0x14 | 4 | Software git commit, the first 8 hex digits |
+| 0x18 | 8 | Reserved, 0 |
+| 0x20 | 32 | Label, ASCII, NUL-padded, e.g. `TP4_1CHIP_RAW_13a` |
+
+If the software runs on hardware exported before the ROM was added, the block
+is all zeros. Software older than this command does not recognise 0x29.
+
+A Python decoder:
+
+```python
+import struct, datetime
+
+def decode_build_id(reply):
+    blk = reply[2:66]
+    if len(blk) < 64 or blk[0:4] != b'TP4I':
+        return None
+    (ver, board, hw_rev, flags, gw_num, variant, _, t,
+     gw_commit, sw_commit) = struct.unpack('>BBBBHcBIII', blk[4:24])
+    return dict(layout=ver, board=board, hw_rev=hw_rev,
+                version=f"{gw_num}{variant.decode().strip(chr(0))}",
+                built=datetime.datetime.fromtimestamp(t, datetime.timezone.utc),
+                gw_commit=f"{gw_commit:08x}" + ("+" if flags & 1 else ""),
+                sw_commit=f"{sw_commit:08x}" + ("+" if flags & 2 else ""),
+                label=blk[32:64].rstrip(b'\0').decode())
+```
+
+A `+` after a commit means the build was made from a working tree with
+uncommitted changes.
+
 ### ID 0x32: Set Gain LUT
 
 Loads one column of the per-pixel gain lookup table. The FPGA applies this
@@ -571,6 +636,35 @@ ASIC responses can be either of DATA or of CONTROL/STATUS type, as described in 
 
 When the system is operating in “Raw” data mode (using either the design from the “Main” branch of the repo, or using the “Crunched” branch- see below- with all of the data processing switched off), the data packets appearing in the UDP stream will just be a series of ASIC responses, as described above. Interpretation of the packets is done in software in the host computer.
 
+
+## Making release files
+
+The .bit and .mcs files carry the build identification block, read back with
+command [0x29](#id-0x29-read-build-id). It is written into
+the `id_rom_AXI` BRAM of the implemented design by
+`scripts/id_rom.tcl` in the gateware repo, so changing it does not need a new
+synthesis or implementation run.
+
+One-time setup, for a project that does not yet have the ROM: in the Vivado
+Tcl console run `source scripts/add_id_rom_to_bd.tcl`. This adds the module to
+the block design at 0x0010_2000, where Vitis sees it as
+`XPAR_ID_ROM_AXI_0_BASEADDR`. Then regenerate, implement and export the XSA as
+usual, and rebuild the software platform from the new XSA.
+
+For each release, after implementation and after building the software:
+
+```tcl
+source scripts/id_rom.tcl
+tp4_make_release -gw_num 13 -sw_variant a -board 0 -hw_rev 0 \
+    -elf /home/richardraffanti/xilproj/TP4_FPGA_software/TP4_service/build/TP4_raw.elf
+```
+
+This opens impl_1, programs the ROM, writes the bitstream, merges the ELF
+with `updatemem`, and writes the .mcs (SPIx4, as before). The files go to
+`TP4_1CHIP_RAW_V20252.configfiles/TP4_1CHIP_RAW_13a/`: the .bit, .mcs and
+.prm, plus `TP4_1CHIP_RAW_13a_id.txt` listing what was put in the ROM. The git
+commits are taken from the project's repo and from the repo holding the ELF.
+The other options are listed at the top of the script.
 
 ## MicroBlaze Software
 
