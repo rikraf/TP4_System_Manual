@@ -255,7 +255,7 @@ Several of these reset commands are unused. * indicates more details below.
 |0x25|0|NA|Set IIC MUX  to '1' (unused)|
 |0x26|7|Trip points, config|Set TMP102 over-temperature trip points*|
 |0x27|0|NA|Read back TMP102 trip points*|
-|0x28|0|NA|Read the four TMP102 temperatures*|
+|0x28|0|NA|Read the TMP102 temperatures*|
 |0x29|0|NA|Read the build ID*|
 |0x30|0|NA|Open ASIC Shutter|
 |0x31|0|NA|Close Shutter|
@@ -391,8 +391,8 @@ Example: `20 04 00` sends a temperature-only housekeeping packet about every
 The interval count restarts when this command is received, so the first
 packet after the command arrives one full interval later.
 
-In mode 0, each packet contains the four TMP102 board temperatures (12-byte
-packet). These are read over I2C and do not use the ASIC, so mode 0 is safe
+In mode 0, each packet contains the four TMP102 board temperature slots
+(12-byte packet; see [TMP102 sensors fitted](#tmp102-sensors-fitted)). These are read over I2C and do not use the ASIC, so mode 0 is safe
 to use at any time.
 
 In mode 1, the FPGA also reads four analog values through the ASIC's internal
@@ -407,8 +407,24 @@ ADC (20-byte packet). Be aware of two side effects:
 
 ### ID 0x26: Set TMP102 trip points
 
-Sets the over-temperature trip points of all four TMP102 board temperature
+Sets the over-temperature trip points of the TMP102 board temperature
 sensors. The sensors' ALERT outputs drive a hardware interlock.
+
+#### TMP102 sensors fitted
+
+The number of TMP102 sensors depends on the board. The software reads the
+board type from the hardware ID in the build ID ROM (see command 0x29):
+
+| board | sensors | I2C addresses |
+|---|---|---|
+| Single_ETU | 4 | 0x48–0x4B |
+| TP4_COMPACT | 1 | 0x49 |
+
+Commands 0x26–0x28 and the HK packets use only the sensors that are fitted.
+Replies and HK packets always keep four slots, so slot n is always the sensor
+at address 0x48 + n; the slots of sensors that are not fitted are 0. On
+TP4_COMPACT the reading is in slot 1. If the ROM is not programmed, the
+software assumes Single_ETU.
 
 | byte | contents |
 |---|---|
@@ -428,19 +444,19 @@ T_HIGH is the trip point. T_LOW is the point at which the alert clears again
 In the configuration register, keep TM = 0 (comparator mode) and POL = 0
 (ALERT active low). Otherwise the hardware interlock will not work.
 
-The same values are written to all four sensors. The FPGA sends no reply, but
+The same values are written to every sensor fitted. The FPGA sends no reply, but
 prints the values it wrote on the console. Use command 0x27 to check them.
 
 ### ID 0x27: Read TMP102 trip points
 
-Reads back the T_HIGH and T_LOW trip points from all four TMP102 sensors. The
+Reads back the T_HIGH and T_LOW trip points from the TMP102 sensors. The
 command is a single byte, 0x27. The FPGA replies with an 18-byte packet:
 
 | byte | contents |
 |---|---|
 | 0 | 0xA5 |
 | 1 | 0x27 |
-| 2+4n – 3+4n | T_HIGH of sensor n (n = 0–3), MS byte first |
+| 2+4n – 3+4n | T_HIGH of sensor n (n = 0–3, address 0x48 + n; 0 if not fitted), MS byte first |
 | 4+4n – 5+4n | T_LOW of sensor n, MS byte first |
 
 Values are in the same format as for command 0x26. If an I2C error occurs, the
@@ -449,7 +465,7 @@ valid.
 
 ### ID 0x28: Read TMP102 temperatures
 
-Reads the current temperature from all four TMP102 sensors. The command is a
+Reads the current temperature from the TMP102 sensors. The command is a
 single byte, 0x28. This uses only the I2C bus, not the ASIC, so it is safe to
 use at any time. The FPGA replies with a 10-byte packet:
 
@@ -457,7 +473,7 @@ use at any time. The FPGA replies with a 10-byte packet:
 |---|---|
 | 0 | 0xA5 |
 | 1 | 0x28 |
-| 2+2n – 3+2n | Temperature of sensor n (n = 0–3), MS byte first |
+| 2+2n – 3+2n | Temperature of sensor n (n = 0–3, address 0x48 + n; 0 if not fitted), MS byte first |
 
 Values are in the same format as for command 0x26 (°C × 256). If an I2C error
 occurs, the reply is still sent, but the values from the failed sensor onwards
@@ -486,7 +502,7 @@ Offsets are from the start of the block, so add 2 for the offset in the reply.
 |---|---|---|
 | 0x00 | 4 | Magic, ASCII `TP4I`. Anything else means the ROM was not programmed |
 | 0x04 | 1 | Layout version, 1 |
-| 0x05 | 1 | Hardware ID: 0 = Single ETU, 1 = TP4_COMPACT |
+| 0x05 | 1 | Hardware ID: 0 = Single ETU, 1 = TP4_COMPACT. Set from the gateware's WHICH_HW parameter; the software uses it to choose the TMP102 sensors |
 | 0x06 | 1 | Hardware revision |
 | 0x07 | 1 | Flags: bit 0 = the gateware repo had uncommitted changes; bit 1 = the software repo had uncommitted changes |
 | 0x08 | 2 | Gateware compile number (the 12 in 12b) |
