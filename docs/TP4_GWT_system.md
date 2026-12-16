@@ -264,6 +264,38 @@ Several of these reset commands are unused. * indicates more details below.
 |0x40|10|Centrioder parameters| Setup centroider*
 |0x41|1|DIGPIX bits|Turn DIGPIX outputs on or off*|
 
+### ID 0x11: Set crunched mode switches
+
+Sets the switches that control the crunched data flow (see
+[“Crunched” data flow](#crunched-data-flow)), plus the DIGPIX pulse width.
+Each switch turns one processing stage on (1) or bypasses it (0).
+
+| byte | contents | switch |
+|---|---|---|
+| 0 | 0x11 | |
+| 1 | Decode the pixel address into column and row | `decode_pixadd` |
+| 2 | Decode the TOA from Gray code to binary | `decode_gray` |
+| 3 | Combine TOA, TOT, fine and microfine TOA into complete TOA and TOT | `decode_tottoa` |
+| 4 | DIGPIX pulse width, 0–255 | |
+| 5 | Extend the TOA with the Rollover core | `rollover_on` |
+| 6 | Apply the per-pixel gain and offset (commands 0x32, 0x33) | `gain/os_on` |
+| 7 | Turn on the centroider and put it in the data flow | `centroid_on` |
+
+Bytes 1–3 and 5–7 must be 0 or 1. The firmware does not mask these values,
+so any other value also changes neighbouring control bits.
+
+Every command sets all seven settings, so send the ones you want to keep
+along with the one you are changing.
+
+At power-up the settings are: bytes 1, 2, 3, 5 and 6 = 1, DIGPIX pulse width
+0x10, centroider off (byte 7 = 0). Turning the centroider on changes the
+science data format: see [“Crunched” data flow](#crunched-data-flow).
+
+The FPGA sends no reply.
+
+The centroider switch (byte 7) only works in the crunched-mode firmware
+build.
+
 ### ID 0x16: Write ASIC reg
 
 Writes data to one ASIC register over the slow-control link. The FPGA sends
@@ -553,8 +585,8 @@ full load takes 448 commands.
 | 2–3 | Column number, 0–447, LS byte first |
 | 4–1027 | 512 gain values, rows 0 to 511, 2 bytes each, LS byte first |
 
-Gain values are fixed-point with 8 fractional bits: 0x0100 = 1.0 and
-0x0080 = 0.5. At power-up every pixel's gain is set to 1.0.
+Gain values are signed fixed-point with 8 fractional bits: 0x0100 = 1.0 and
+0x0080 = 0.5. The range is −128.0 (0x8000) to +127.996 (0x7FFF). At power-up every pixel's gain is set to 1.0.
 
 The FPGA sends no reply. A column number above 447 is ignored.
 
@@ -574,8 +606,10 @@ place of the gains.
 | 2–3 | Column number, 0–447, LS byte first |
 | 4–1027 | 512 offset values, rows 0 to 511, 2 bytes each, LS byte first |
 
-Offset values are signed 16-bit integers. At power-up every pixel's offset is
-set to 0.
+Offset values use the same signed fixed-point format as the gains, with 8
+fractional bits: 0x0100 = 1.0, 0x6400 = 100.0 and 0xFF00 = −1.0. The range is
+−128.0 (0x8000) to +127.996 (0x7FFF). At power-up every pixel's offset is set
+to 0.
 
 The FPGA sends no reply. A column number above 447 is ignored.
 
