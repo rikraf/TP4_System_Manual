@@ -228,6 +228,90 @@ Where:
 The 1GbE interface has a fixed IP address of 192.168.1.10 and expects the host to be at 192.168.1.100. Command and command response packets are written to the system’s UDP port 5001; science packets are written to the host’s UDP port 5001 and housekeeping packets are written to port 5002.
 ## Housekeeping Data Format 
 
+The FPGA sends housekeeping (HK) packets on its own, at a fixed interval, to
+UDP port 5002 on the host. They come from a different port than the command
+replies (5001). So a logging program such as `HKLOG_tp4.py` can listen to
+them while another script owns the command port.
+
+Command 0x20 sets how often packets are sent, and whether they include ASIC
+readings (see [ID 0x20: Set HK Interval](#id-0x20-set-hk-interval)). At
+power-up the FPGA sends a temperature-only packet about every 5 s. An interval
+of 0 stops the packets.
+
+Each packet starts with a 4-byte header, followed by 2-byte values, MS byte
+first:
+
+| byte | contents |
+|---|---|
+| 0 | 0xA5 (marker) |
+| 1 | 0x20 (packet type: housekeeping) |
+| 2 | Mode: 0 = board temperatures only, 1 = temperatures plus ASIC ADC readings |
+| 3 | Reserved, 0 |
+| 4+2n – 5+2n | TMP102 temperature, slot n (n = 0–3) |
+| 12+2n – 13+2n | ASIC ADC reading n (n = 0–3), mode 1 only |
+
+A mode-0 packet is 12 bytes long, and a mode-1 packet is 20 bytes. Check byte 2
+or the packet length before reading the ASIC values.
+
+### Board temperatures
+
+Slot n is the TMP102 at I2C address 0x48 + n. Which sensors are fitted depends
+on the board: Single_ETU uses all four slots, and TP4_COMPACT only slot 1 (see
+[TMP102 sensors fitted](#tmp102-sensors-fitted)). The slots of sensors that
+are not fitted are 0. If an I2C error occurs, the FPGA stops reading, so the
+slots after the failed sensor are also 0.
+
+The values are in the TMP102 format: a signed 12-bit value in the top 12 bits,
+0.0625 °C per count. Treat the 16-bit value as signed and divide by 256 to get
+°C (or shift right by 4 and multiply by 0.0625).
+
+### ASIC ADC readings (mode 1)
+
+In mode 1, the FPGA uses the ASIC's internal ADC to measure four signals from
+the center periphery. For each one, it sets the analog mux (register 0xA01A),
+triggers a conversion (0xA033), and reads the result (0xA034):
+
+| n | signal |
+|---|---|
+| 0 | VBG100mV: the bandgap reference |
+| 1 | TEMP: the ASIC temperature sensor |
+| 2 | PSAN_0: analog supply |
+| 3 | PSDG_0: digital supply |
+
+Each reading is the top 16 bits of the 32-bit ADC result, as a signed value.
+To convert it to volts:
+
+V = 0.6 + 1.2 × value × 65536 / ((OSR + 1) × OSR)
+
+OSR is the oversampling ratio in ASIC register 0xA031 (`HKLOG_tp4.py` assumes
+16384). `HKLOG_tp4.py` also works out the ASIC temperature from the first two
+readings:
+
+T (°C) = (V_TEMP − V_VBG100mV) × (−564.4) + 375.9
+
+Mode 1 overwrites register 0xA01A and holds up the FPGA for more than 100 ms
+for each packet. See [ID 0x20](#id-0x20-set-hk-interval) before using it during
+a measurement.
+
+### Python decoder
+
+```python
+import struct
+
+def decode_hk(pkt, osr=16384):
+    if len(pkt) < 12 or pkt[0] != 0xA5 or pkt[1] != 0x20:
+        return None
+    mode = pkt[2]
+    temps = [t / 256 for t in struct.unpack('>4h', pkt[4:12])]
+    hk = dict(mode=mode, temps_c=temps)
+    if mode == 1 and len(pkt) >= 20:
+        volts = [0.6 + 1.2 * v * 65536 / ((osr + 1) * osr)
+                 for v in struct.unpack('>4h', pkt[12:20])]
+        hk['asic_volts'] = volts
+        hk['asic_temp_c'] = (volts[1] - volts[0]) * -564.4 + 375.9
+    return hk
+```
+
 ## Command Data Format
 
 Commands are sent out in UDP packets of various lengths, to UDP port 5001.
@@ -539,7 +623,7 @@ Offsets are from the start of the block, so add 2 for the offset in the reply.
 | 0x07 | 1 | Flags: bit 0 = the gateware repo had uncommitted changes; bit 1 = the software repo had uncommitted changes |
 | 0x08 | 2 | Gateware compile number (the 12 in 12b) |
 | 0x0A | 1 | Software variant letter, ASCII (the b in 12b); 0 if none |
-| 0x0B | 1 | Reserved, 0 |
+| 0x0B | 1 | Gateware features: bit 0 = crunched data path (the block design has the centroider). The software uses this to decide whether to use the gain/offset LUTs and the centroider. 0 in builds made before this was added, which is correct for them |
 | 0x0C | 4 | Build time, Unix seconds (UTC) |
 | 0x10 | 4 | Gateware git commit, the first 8 hex digits |
 | 0x14 | 4 | Software git commit, the first 8 hex digits |
@@ -558,9 +642,10 @@ def decode_build_id(reply):
     blk = reply[2:66]
     if len(blk) < 64 or blk[0:4] != b'TP4I':
         return None
-    (ver, board, hw_rev, flags, gw_num, variant, _, t,
+    (ver, board, hw_rev, flags, gw_num, variant, features, t,
      gw_commit, sw_commit) = struct.unpack('>BBBBHcBIII', blk[4:24])
     return dict(layout=ver, board=board, hw_rev=hw_rev,
+                crunched=bool(features & 1),
                 version=f"{gw_num}{variant.decode().strip(chr(0))}",
                 built=datetime.datetime.fromtimestamp(t, datetime.timezone.utc),
                 gw_commit=f"{gw_commit:08x}" + ("+" if flags & 1 else ""),
@@ -715,6 +800,16 @@ with `updatemem`, and writes the .mcs (SPIx4, as before). The files go to
 .prm, plus `TP4_1CHIP_RAW_13a_id.txt` listing what was put in the ROM. The git
 commits are taken from the project's repo and from the repo holding the ELF.
 The other options are listed at the top of the script.
+
+Each gateware project has its own copy of `scripts/id_rom.tcl`. They differ in
+the default file name and in where the ROM's hardware ID and features bytes
+come from:
+
+| project | default name | hardware ID (0x05) | features (0x0B) |
+|---|---|---|---|
+| TP4_1CHIP_RAW_VCU128 | `TP4_1CHIP_RAW_<NN><v>` | `-board` option | 0 |
+| TP4_1CHIP_multipair | `TP4_1CHIP_MP_<NN><v>` | WHICH_HW parameter in the block design | 0 |
+| TP4_1CHIP_CRUNCHED_VCU128 | `TP4_1CHIP_CRUNCHED_<NN><v>` | `-board` option | bit 0 set if the block design has the AXIS_CENTROIDER IP |
 
 ## MicroBlaze Software
 
